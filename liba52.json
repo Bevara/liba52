@@ -1,6 +1,6 @@
 {
     "name": "liba52",
-    "version": "1.0.3",
+    "version": "1.0.10",
     "description": "A52 decoder",
     "filters": [
         "rfac3",
