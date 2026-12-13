@@ -166,20 +166,51 @@ static GFINLINE s32 blah (s32 i)
 	return i - 0x43c00000;
 }
 
-static GFINLINE void float_to_int (float * _f, s16 *samps, int nchannels)
+/* Bevara: interleaves through map, which gives for each output channel the
+ * liba52 plane it comes from (see a52dec_channel_map). */
+static GFINLINE void float_to_int (float * _f, s16 *samps, int nchannels, const int *map)
 {
 	int i, j, c;
 	s32 * f = (s32 *) _f;       // XXX assumes IEEE float format
 
 	j = 0;
-	nchannels *= 256;
 	for (i = 0; i < 256; i++) {
-		for (c = 0; c < nchannels; c += 256)
-			samps[j++] = blah (f[i + c]);
+		for (c = 0; c < nchannels; c++)
+			samps[j++] = blah (f[i + 256 * map[c]]);
 	}
 }
 
 /**** end */
+
+/* liba52 gives its planes in its own order: the LFE first when there is one,
+ * then left, centre, right, then the surrounds. GPAC wants the order of the
+ * bits of the channel layout: left, right, centre, LFE, then the surrounds
+ * (GF_AUDIO_CH_*). Fills map, output channel -> liba52 plane, and returns the
+ * channel count. */
+static int a52dec_channel_map(u32 flags, int *map)
+{
+	/* per mode: the planes in GPAC order without the LFE, and how many of
+	 * them are front channels (the LFE comes right after those) */
+	static const int order[11][5] = {
+		{0, 1}, {0}, {0, 1}, {0, 2, 1}, {0, 1, 2}, {0, 2, 1, 3},
+		{0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0}, {0}, {0, 1}
+	};
+	static const int count[11] = {2, 1, 2, 3, 3, 4, 4, 5, 1, 1, 2};
+	static const int fronts[11] = {2, 1, 2, 3, 2, 3, 2, 3, 1, 1, 2};
+	u32 mode = flags & A52_CHANNEL_MASK;
+	int lfe = (flags & A52_LFE) ? 1 : 0;
+	int i, n = 0;
+	if (mode > 10)
+		mode = 2;
+	for (i = 0; i < count[mode]; i++) {
+		if (lfe && (i == fronts[mode]))
+			map[n++] = 0;
+		map[n++] = order[mode][i] + lfe;
+	}
+	if (lfe && (count[mode] == fronts[mode]))
+		map[n++] = 0;
+	return n;
+}
 
 static const int ac3_channels[8] = {
 	2, 1, 2, 3, 3, 4, 4, 5
@@ -189,6 +220,7 @@ static GF_Err a52dec_process(GF_Filter *filter)
 {
 	short *out_samples;
 	int i, len, bit_rate;
+	int map[6];
 	u32 size;
 	const char *data;
 	u8 *buffer;
@@ -256,11 +288,14 @@ static GF_Err a52dec_process(GF_Filter *filter)
 	}
 
 	out_samples = (short*)buffer;
+	if (a52dec_channel_map(ctx->flags, map) != ctx->num_channels) {
+		for (i=0; i<ctx->num_channels; i++) map[i] = i;
+	}
 	for (i=0; i<6; i++) {
 		if (a52_block(ctx->codec))
 			return GF_NON_COMPLIANT_BITSTREAM;
 
-		float_to_int(ctx->samples, out_samples + i * 256 * ctx->num_channels, ctx->num_channels);
+		float_to_int(ctx->samples, out_samples + i * 256 * ctx->num_channels, ctx->num_channels, map);
 	}
 	gf_filter_pck_send(dst_pck);
 
