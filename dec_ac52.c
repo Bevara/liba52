@@ -242,7 +242,10 @@ static GF_Err a52dec_process(GF_Filter *filter)
 
 	data = gf_filter_pck_get_data(pck, &size);
 	len = a52_syncinfo((u8 *) data, &flags, &sample_rate, &bit_rate);
-	if (!len) return GF_NON_COMPLIANT_BITSTREAM;
+	if (!len) {
+		gf_filter_pid_drop_packet(ctx->ipid);
+		return GF_NON_COMPLIANT_BITSTREAM;
+	}
 
 	num_channels = ac3_channels[flags & 7];
 	if (flags & A52_LFE) num_channels++;
@@ -263,19 +266,15 @@ static GF_Err a52dec_process(GF_Filter *filter)
 	level = 1;
 	if ( a52_frame(ctx->codec, (u8 *) data, &ctx->flags, &level, 384)) {
 		GF_LOG(GF_LOG_DEBUG, GF_LOG_CODEC, ("[A52] Error decoding AU\n" ));
-		if (pck) gf_filter_pid_drop_packet(ctx->ipid);
+		gf_filter_pid_drop_packet(ctx->ipid);
 		return GF_NON_COMPLIANT_BITSTREAM;
 	}
 	dst_pck = gf_filter_pck_new_alloc(ctx->opid, ctx->num_channels * sizeof(short) * AC3_FRAME_SIZE, &buffer);
 	if (!dst_pck) return GF_OUT_OF_MEM;
 
-	if (pck) {
-		ctx->last_cts = gf_filter_pck_get_cts(pck);
-		ctx->timescale = gf_filter_pck_get_timescale(pck);
-		gf_filter_pck_merge_properties(pck, dst_pck);
-
-		gf_filter_pid_drop_packet(ctx->ipid);
-	}
+	ctx->last_cts = gf_filter_pck_get_cts(pck);
+	ctx->timescale = gf_filter_pck_get_timescale(pck);
+	gf_filter_pck_merge_properties(pck, dst_pck);
 	gf_filter_pck_set_cts(dst_pck, ctx->last_cts);
 	if (ctx->timescale != ctx->sample_rate) {
 		u64 dur = AC3_FRAME_SIZE * ctx->timescale;
@@ -292,11 +291,19 @@ static GF_Err a52dec_process(GF_Filter *filter)
 		for (i=0; i<ctx->num_channels; i++) map[i] = i;
 	}
 	for (i=0; i<6; i++) {
-		if (a52_block(ctx->codec))
+		if (a52_block(ctx->codec)) {
+			gf_filter_pck_discard(dst_pck);
+			gf_filter_pid_drop_packet(ctx->ipid);
 			return GF_NON_COMPLIANT_BITSTREAM;
+		}
 
 		float_to_int(ctx->samples, out_samples + i * 256 * ctx->num_channels, ctx->num_channels, map);
 	}
+	/* Bevara: only now. a52_frame reads the header and keeps a pointer into the
+	 * packet, through which a52_block reads the rest. Once dropped, the packet
+	 * can be freed: GPAC only keeps 50 of them for reuse, and one block of
+	 * httpin holds more than a hundred frames. */
+	gf_filter_pid_drop_packet(ctx->ipid);
 	gf_filter_pck_send(dst_pck);
 
 	return GF_OK;
